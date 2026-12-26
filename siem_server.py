@@ -1122,7 +1122,8 @@ def api_investigate(ip):
                 hops.append({'hop': hop_num, 'host': rest, 'ip': '', 'ms': ''})
         result['traceroute'] = hops
     except Exception as e:
-        result['traceroute'] = [{'hop': 1, 'host': f'Error: {e}', 'ip': '', 'ms': ''}]
+        print(f'[WARN] traceroute failed: {e}', flush=True)
+        result['traceroute'] = [{'hop': 1, 'host': 'Traceroute failed or timed out', 'ip': '', 'ms': ''}]
 
     # 4. Active connections from this IP right now
     try:
