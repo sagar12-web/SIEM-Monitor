@@ -4,7 +4,10 @@
 #  Usage: curl -sSL https://raw.githubusercontent.com/sagar12-web/SIEM-Monitor/main/install.sh | bash
 # ─────────────────────────────────────────────────────────────
 
-set -e
+set -euo pipefail
+
+# Everything runs from main(), so a download that stops halfway runs nothing.
+main() {
 
 REPO="https://github.com/sagar12-web/SIEM-Monitor"
 RAW="https://raw.githubusercontent.com/sagar12-web/SIEM-Monitor/main"
@@ -31,22 +34,29 @@ if ! command -v python3 &>/dev/null; then
   exit 1
 fi
 
+if ! python3 -c "import sys; sys.exit(sys.version_info < (3, 10))"; then
+  echo "❌  Python 3.10 or higher is required."
+  exit 1
+fi
+
 PYTHON_VERSION=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
 echo "✅  Python $PYTHON_VERSION found"
 
 # ── 3. Create install directory ───────────────────────────────
 echo "📁  Installing to $INSTALL_DIR ..."
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR/vendor"
 
 # ── 4. Download app files ─────────────────────────────────────
 echo "⬇️   Downloading files..."
-curl -sSL "$RAW/siem_server.py"   -o "$INSTALL_DIR/siem_server.py"
-curl -sSL "$RAW/dashboard.html"   -o "$INSTALL_DIR/dashboard.html"
-curl -sSL "$RAW/requirements.txt" -o "$INSTALL_DIR/requirements.txt"
+for f in siem_server.py dashboard.html requirements.txt vendor/socket.io.min.js vendor/chart.umd.js; do
+  curl -fsSL "$RAW/$f" -o "$INSTALL_DIR/$f"
+done
 
 # ── 5. Install Python dependencies ───────────────────────────
 echo "📦  Installing Python dependencies..."
-python3 -m pip install -q -r "$INSTALL_DIR/requirements.txt" --user
+# A virtual environment keeps these packages apart from the rest of your Mac.
+python3 -m venv "$INSTALL_DIR/.venv"
+"$INSTALL_DIR/.venv/bin/python" -m pip install -q -r "$INSTALL_DIR/requirements.txt"
 
 # ── 6. Create launcher script ─────────────────────────────────
 LAUNCHER="$INSTALL_DIR/start.sh"
@@ -54,10 +64,8 @@ cat > "$LAUNCHER" << EOF
 #!/bin/bash
 echo "🛡️  Starting LocalSIEM..."
 cd "$INSTALL_DIR"
-python3 -m pip install -q -r requirements.txt --user 2>/dev/null
-sleep 1
-open "http://localhost:$PORT"
-python3 siem_server.py
+(sleep 2; open "http://localhost:$PORT") &
+.venv/bin/python siem_server.py
 EOF
 chmod +x "$LAUNCHER"
 
@@ -109,7 +117,15 @@ echo "  Dashboard → http://localhost:$PORT"
 echo ""
 
 # ── 9. Ask to launch now ──────────────────────────────────────
-read -p "🚀  Launch LocalSIEM now? (y/n): " LAUNCH
+# Read from the terminal: with "curl | bash", stdin is this script itself.
+LAUNCH=n
+if { : < /dev/tty; } 2>/dev/null; then
+  read -r -p "🚀  Launch LocalSIEM now? (y/n): " LAUNCH < /dev/tty || LAUNCH=n
+fi
 if [[ "$LAUNCH" == "y" || "$LAUNCH" == "Y" ]]; then
   bash "$LAUNCHER"
 fi
+
+}
+
+main "$@"

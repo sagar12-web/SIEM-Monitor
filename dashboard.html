@@ -4,8 +4,8 @@
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>LOCAL SIEM — Blue Team Monitor</title>
-<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="/vendor/socket.io.min.js"></script>
+<script src="/vendor/chart.umd.js"></script>
 <style>
 :root {
   --bg:       #080c14;
@@ -840,6 +840,58 @@ tr:hover td { background: rgba(0,212,255,.04); }
 
 </div><!-- /grid-main -->
 
+<!-- ── INVESTIGATION MODAL ── -->
+<div id="inv-overlay">
+  <div id="inv-modal">
+    <div id="inv-header">
+      <span class="inv-flag" id="inv-flag-text">🌐</span>
+      <div class="inv-meta">
+        <div class="inv-ip" id="inv-ip-text">—</div>
+        <div class="inv-host" id="inv-host-text"></div>
+        <div class="inv-loc" id="inv-loc-text"></div>
+        <div class="inv-badge-row" id="inv-badges"></div>
+      </div>
+      <button id="inv-close" onclick="closeInvestigation()">✕</button>
+    </div>
+    <div id="inv-body"></div>
+    <div id="inv-footer">
+      <div id="inv-footer-threat"></div>
+      <button class="btn btn-cyan" onclick="navigator.clipboard?.writeText(_invCurrentIP)">📋 Copy IP</button>
+      <button class="btn btn-red" onclick="blockFromModal()">🚫 BLOCK IP</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── ADD SERVER / DISK MODAL ── -->
+<div id="add-disk-overlay" style="position:fixed;inset:0;background:rgba(0,0,0,.78);z-index:600;align-items:center;justify-content:center;backdrop-filter:blur(3px)">
+  <div style="background:var(--bg2);border:1px solid var(--yellow);border-radius:10px;padding:28px 28px 22px;width:380px;box-shadow:0 0 40px rgba(255,204,0,.18);animation:modalIn .2s ease">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
+      <div style="display:flex;align-items:center;gap:8px;font-size:15px;font-weight:700;color:var(--yellow)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+        Add Server / Disk
+      </div>
+      <button onclick="closeAddDisk()" style="background:none;border:none;color:var(--textdim);cursor:pointer;font-size:18px;line-height:1">✕</button>
+    </div>
+    <div style="margin-bottom:14px">
+      <label style="font-size:12px;color:var(--textdim);display:block;margin-bottom:5px">MOUNT PATH OR DIRECTORY</label>
+      <input id="add-disk-path" type="text" placeholder="e.g. /Volumes/MyDrive or /mnt/server"
+        onkeydown="if(event.key==='Enter')submitAddDisk()"
+        style="width:100%;box-sizing:border-box;background:var(--bg3);border:1px solid var(--border2);border-radius:5px;color:var(--text);padding:8px 10px;font-size:13px;outline:none">
+    </div>
+    <div style="margin-bottom:18px">
+      <label style="font-size:12px;color:var(--textdim);display:block;margin-bottom:5px">DISPLAY LABEL <span style="opacity:.5">(optional)</span></label>
+      <input id="add-disk-label" type="text" placeholder="e.g. Backup Server"
+        onkeydown="if(event.key==='Enter')submitAddDisk()"
+        style="width:100%;box-sizing:border-box;background:var(--bg3);border:1px solid var(--border2);border-radius:5px;color:var(--text);padding:8px 10px;font-size:13px;outline:none">
+    </div>
+    <div id="add-disk-err" style="color:#ff4466;font-size:12px;margin-bottom:10px;min-height:16px"></div>
+    <div style="display:flex;gap:10px;justify-content:flex-end">
+      <button onclick="closeAddDisk()" class="btn" style="background:var(--bg3);border:1px solid var(--border2);color:var(--textdim)">Cancel</button>
+      <button onclick="submitAddDisk()" class="btn btn-cyan" style="background:rgba(255,204,0,.15);border:1px solid var(--yellow);color:var(--yellow)">Add Disk</button>
+    </div>
+  </div>
+</div>
+
 <script>
 // ─── CLOCK ───────────────────────────────────────────────────────────────────
 function tickClock() {
@@ -1091,10 +1143,10 @@ function updateDisk(disk) {
   container.innerHTML = visible.map(p => {
     const col = p.percent > 85 ? '#ff2244' : p.percent > 70 ? '#ffaa00' : '#ffcc00';
     const errMsg = p.error ? `<div style="color:#ff4466;font-size:11px;margin-top:2px">${esc(p.error)}</div>` : '';
-    const hideBtn = `<button onclick="hideDisk('${esc(p.device)}')" title="Hide this disk" style="background:none;border:none;color:var(--textdim);cursor:pointer;font-size:11px;padding:0 0 0 2px;line-height:1;opacity:.5" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=.5">🙈</button>`;
+    const hideBtn = `<button onclick="hideDisk(${jsArg(p.device)})" title="Hide this disk" style="background:none;border:none;color:var(--textdim);cursor:pointer;font-size:11px;padding:0 0 0 2px;line-height:1;opacity:.5" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=.5">🙈</button>`;
     const removeBtn = p.custom
-      ? `<button onclick="removeDisk('${esc(p.device)}')" title="Remove custom disk" style="background:none;border:none;color:#ff4466;cursor:pointer;font-size:12px;padding:0 0 0 2px;line-height:1;opacity:.7" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=.7">✕</button>`
-      : `<button onclick="removeSystemDisk('${esc(p.device)}')" title="Remove this disk" style="background:none;border:none;color:#ff4466;cursor:pointer;font-size:12px;padding:0 0 0 2px;line-height:1;opacity:.6" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=.6">✕</button>`;
+      ? `<button onclick="removeDisk(${jsArg(p.device)})" title="Remove custom disk" style="background:none;border:none;color:#ff4466;cursor:pointer;font-size:12px;padding:0 0 0 2px;line-height:1;opacity:.7" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=.7">✕</button>`
+      : `<button onclick="removeSystemDisk(${jsArg(p.device)})" title="Remove this disk" style="background:none;border:none;color:#ff4466;cursor:pointer;font-size:12px;padding:0 0 0 2px;line-height:1;opacity:.6" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=.6">✕</button>`;
     const actionBtn = hideBtn + removeBtn;
     return `
     <div data-device="${esc(p.device)}" style="border-left:2px solid ${p.custom ? 'var(--cyan)' : 'var(--yellow)'};padding-left:7px">
@@ -1133,10 +1185,10 @@ function updateConnections(conns, count, high, med) {
     const rowStyle = c.threat === 'CRITICAL' ? 'background:rgba(255,34,68,.05)' :
                      c.threat === 'HIGH'     ? 'background:rgba(255,136,0,.04)'  : '';
     const blockBtn = (c.remote_ip && c.threat !== 'NONE' && c.threat !== 'BLOCKED')
-      ? `<button class="btn btn-red btn-xs" onclick="blockIPDirect('${esc(c.remote_ip)}')">BLOCK</button>`
+      ? `<button class="btn btn-red btn-xs" onclick="blockIPDirect(${jsArg(c.remote_ip)})">BLOCK</button>`
       : '';
     const invBtn = c.remote_ip && !c.private
-      ? `<button class="btn btn-cyan btn-xs" onclick="openInvestigation('${esc(c.remote_ip)}','${esc(c.threat)}','${esc(c.process)} → ${esc(c.remote)}')">🔍</button>`
+      ? `<button class="btn btn-cyan btn-xs" onclick="openInvestigation(${jsArg(c.remote_ip)},${jsArg(c.threat)},${jsArg(c.process + ' → ' + c.remote)})">🔍</button>`
       : '';
     return `<tr style="${rowStyle}">
       <td>${threatBadge(c.threat)}</td>
@@ -1169,11 +1221,11 @@ function addEventToFeed(evt) {
       <span class="event-ts">${esc(evt.date)} ${esc(evt.timestamp)}</span>
       ${canInvestigate ? `
         <button class="btn btn-cyan btn-xs" style="margin-left:auto"
-          onclick="openInvestigation('${esc(evt.source_ip)}','${esc(evt.severity)}','${esc(evt.description).replace(/'/g,"\\'")}')">
+          onclick="openInvestigation(${jsArg(evt.source_ip)},${jsArg(evt.severity)},${jsArg(evt.description)})">
           🔍 Investigate
         </button>
         <button class="btn btn-red btn-xs"
-          onclick="blockIPDirect('${esc(evt.source_ip)}')">
+          onclick="blockIPDirect(${jsArg(evt.source_ip)})">
           🚫 Block
         </button>` : ''}
     </div>
@@ -1224,7 +1276,7 @@ function updateBlocked(ips) {
   list.innerHTML = ips.map(ip => `
     <span class="blocked-chip">
       ${esc(ip)}
-      <button onclick="unblockIP('${esc(ip)}')" title="Unblock">&#x2715;</button>
+      <button onclick="unblockIP(${jsArg(ip)})" title="Unblock">&#x2715;</button>
     </span>`).join('');
 }
 
@@ -1262,31 +1314,29 @@ function updateGPU(gpu) {
 }
 
 // ─── BLOCK / UNBLOCK ─────────────────────────────────────────────────────────
-function blockIP() {
-  const ip = document.getElementById('block-ip-input').value.trim();
-  if (!ip) return;
-  socket.emit('block_ip', { ip });
-  fetch('/api/block', {
+// Resolves to true only if the server confirms the firewall changed
+function firewallRequest(action, ip) {
+  return fetch(`/api/${action}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ip }),
-  });
-  document.getElementById('block-ip-input').value = '';
+  }).then(r => r.json().then(d => {
+    if (!r.ok) alert(d.error || 'The firewall change failed.');
+    return r.ok;
+  })).catch(() => { alert('Could not reach the LocalSIEM server.'); return false; });
+}
+function blockIP() {
+  const input = document.getElementById('block-ip-input');
+  const ip = input.value.trim();
+  if (!ip) return;
+  firewallRequest('block', ip).then(ok => { if (ok) input.value = ''; });
 }
 function blockIPDirect(ip) {
   if (!confirm(`Block IP: ${ip}?`)) return;
-  fetch('/api/block', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ip }),
-  }).then(() => socket.emit('block_ip', { ip }));
+  firewallRequest('block', ip);
 }
 function unblockIP(ip) {
-  fetch('/api/unblock', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ip }),
-  }).then(() => socket.emit('unblock_ip', { ip }));
+  firewallRequest('unblock', ip);
 }
 document.getElementById('block-ip-input').addEventListener('keydown', e => {
   if (e.key === 'Enter') blockIP();
@@ -1311,7 +1361,12 @@ function esc(s) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+// Quote a value as a JavaScript string inside an onclick="..." attribute
+function jsArg(s) {
+  return esc(JSON.stringify(String(s ?? '')));
 }
 
 // ─── PRIVACY MONITOR ─────────────────────────────────────────────────────────
@@ -1455,7 +1510,7 @@ function updateActiveSites(sites) {
         <div class="site-proc">${esc(s.process)}</div>
         <div class="site-age">⏱ ${age} &nbsp; ×${s.count}</div>
       </div>
-      ${s.threat !== 'NONE' ? `<button class="btn btn-red btn-xs" onclick="blockIPDirect('${esc(s.ip)}')">BLOCK</button>` : ''}
+      ${s.threat !== 'NONE' ? `<button class="btn btn-red btn-xs" onclick="blockIPDirect(${jsArg(s.ip)})">BLOCK</button>` : ''}
     </div>`;
   }).join('');
 }
@@ -1638,16 +1693,14 @@ function closeInvestigation() {
 
 function blockFromModal() {
   if (!_invCurrentIP) return;
-  fetch('/api/block', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ip: _invCurrentIP}),
-  }).then(() => {
+  const ip = _invCurrentIP;
+  firewallRequest('block', ip).then(ok => {
+    if (!ok) return;
     closeInvestigation();
     // Show brief confirmation
     const badge = document.getElementById('threat-badge');
     const orig  = badge.textContent;
-    badge.textContent = `BLOCKED: ${_invCurrentIP}`;
+    badge.textContent = `BLOCKED: ${ip}`;
     setTimeout(() => { badge.textContent = orig; }, 2500);
   });
 }
@@ -1692,58 +1745,5 @@ document.getElementById('add-disk-overlay').addEventListener('click', e => {
   if (e.target === document.getElementById('add-disk-overlay')) closeAddDisk();
 });
 </script>
-
-<!-- ── INVESTIGATION MODAL ── -->
-<div id="inv-overlay">
-  <div id="inv-modal">
-    <div id="inv-header">
-      <span class="inv-flag" id="inv-flag-text">🌐</span>
-      <div class="inv-meta">
-        <div class="inv-ip" id="inv-ip-text">—</div>
-        <div class="inv-host" id="inv-host-text"></div>
-        <div class="inv-loc" id="inv-loc-text"></div>
-        <div class="inv-badge-row" id="inv-badges"></div>
-      </div>
-      <button id="inv-close" onclick="closeInvestigation()">✕</button>
-    </div>
-    <div id="inv-body"></div>
-    <div id="inv-footer">
-      <div id="inv-footer-threat"></div>
-      <button class="btn btn-cyan" onclick="navigator.clipboard?.writeText(_invCurrentIP)">📋 Copy IP</button>
-      <button class="btn btn-red" onclick="blockFromModal()">🚫 BLOCK IP</button>
-    </div>
-  </div>
-</div>
-
-<!-- ── ADD SERVER / DISK MODAL ── -->
-<div id="add-disk-overlay" style="position:fixed;inset:0;background:rgba(0,0,0,.78);z-index:600;align-items:center;justify-content:center;backdrop-filter:blur(3px)">
-  <div style="background:var(--bg2);border:1px solid var(--yellow);border-radius:10px;padding:28px 28px 22px;width:380px;box-shadow:0 0 40px rgba(255,204,0,.18);animation:modalIn .2s ease">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
-      <div style="display:flex;align-items:center;gap:8px;font-size:15px;font-weight:700;color:var(--yellow)">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-        Add Server / Disk
-      </div>
-      <button onclick="closeAddDisk()" style="background:none;border:none;color:var(--textdim);cursor:pointer;font-size:18px;line-height:1">✕</button>
-    </div>
-    <div style="margin-bottom:14px">
-      <label style="font-size:12px;color:var(--textdim);display:block;margin-bottom:5px">MOUNT PATH OR DIRECTORY</label>
-      <input id="add-disk-path" type="text" placeholder="e.g. /Volumes/MyDrive or /mnt/server"
-        onkeydown="if(event.key==='Enter')submitAddDisk()"
-        style="width:100%;box-sizing:border-box;background:var(--bg3);border:1px solid var(--border2);border-radius:5px;color:var(--text);padding:8px 10px;font-size:13px;outline:none">
-    </div>
-    <div style="margin-bottom:18px">
-      <label style="font-size:12px;color:var(--textdim);display:block;margin-bottom:5px">DISPLAY LABEL <span style="opacity:.5">(optional)</span></label>
-      <input id="add-disk-label" type="text" placeholder="e.g. Backup Server"
-        onkeydown="if(event.key==='Enter')submitAddDisk()"
-        style="width:100%;box-sizing:border-box;background:var(--bg3);border:1px solid var(--border2);border-radius:5px;color:var(--text);padding:8px 10px;font-size:13px;outline:none">
-    </div>
-    <div id="add-disk-err" style="color:#ff4466;font-size:12px;margin-bottom:10px;min-height:16px"></div>
-    <div style="display:flex;gap:10px;justify-content:flex-end">
-      <button onclick="closeAddDisk()" class="btn" style="background:var(--bg3);border:1px solid var(--border2);color:var(--textdim)">Cancel</button>
-      <button onclick="submitAddDisk()" class="btn btn-cyan" style="background:rgba(255,204,0,.15);border:1px solid var(--yellow);color:var(--yellow)">Add Disk</button>
-    </div>
-  </div>
-</div>
-
 </body>
 </html>
