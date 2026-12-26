@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import threading
@@ -21,9 +22,51 @@ from flask import Flask, send_file, jsonify, request
 from flask_socketio import SocketIO, emit
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-app = Flask(__name__, static_folder=_HERE, template_folder=_HERE)
-app.config['SECRET_KEY'] = 'siem-local-only'
-socketio = SocketIO(app, cors_allowed_origins='*', async_mode='threading')
+PORT = 5555
+_ALLOWED_HOSTS = {f'localhost:{PORT}', f'127.0.0.1:{PORT}'}
+_ALLOWED_ORIGINS = [f'http://{h}' for h in sorted(_ALLOWED_HOSTS)]
+
+app = Flask(__name__, static_folder=os.path.join(_HERE, 'vendor'), static_url_path='/vendor')
+app.config['SECRET_KEY'] = secrets.token_hex(32)
+socketio = SocketIO(app, cors_allowed_origins=_ALLOWED_ORIGINS, async_mode='threading')
+
+
+class _LocalOnly:
+    """Refuse requests that other websites make to the dashboard.
+
+    Listening on 127.0.0.1 is not enough: any page open in the browser can send
+    requests to localhost. This wraps the whole app, Socket.IO included.
+    """
+    def __init__(self, wsgi_app):
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        # An unknown Host means DNS rebinding; an unknown Origin is another site.
+        origin = environ.get('HTTP_ORIGIN')
+        ok = (environ.get('HTTP_HOST', '').lower() in _ALLOWED_HOSTS
+              and (origin is None or origin in _ALLOWED_ORIGINS))
+        # Following a link to the dashboard itself is fine; API calls are not.
+        if environ.get('PATH_INFO', '/') != '/' and \
+                environ.get('HTTP_SEC_FETCH_SITE') in ('cross-site', 'same-site'):
+            ok = False
+        if not ok:
+            start_response('403 Forbidden', [('Content-Type', 'text/plain')])
+            return [b'Forbidden']
+        return self.wsgi_app(environ, start_response)
+
+
+app.wsgi_app = _LocalOnly(app.wsgi_app)
+
+
+@app.after_request
+def _security_headers(resp):
+    resp.headers['Content-Security-Policy'] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        f"connect-src 'self' ws://localhost:{PORT} ws://127.0.0.1:{PORT}; "
+        "frame-ancestors 'none'")
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    return resp
 
 # ─── Global State ─────────────────────────────────────────────────────────────
 
@@ -36,13 +79,17 @@ _custom_disk_paths: list = []   # list of {'label': str, 'path': str}
 # System disks removed by user (persists until server restarts)
 _removed_system_disks: set = set()  # set of device strings e.g. 'disk3s1s1'
 
-# Per-IP tracking for threat detection
-# ip -> list of (timestamp, port)
-connection_history: dict = defaultdict(list)
-# ip -> list of timestamps (for rate detection)
-connection_rates: dict = defaultdict(list)
-# Set of (ip, local_port) pairs we have already fired an alert for in this session
-alerted_connections: set = set()
+# Per-IP tracking for threat detection. Each connection is recorded once, when it
+# first appears, so a long-lived connection does not count again on every poll.
+_detect_lock = threading.Lock()
+_known_conns: set = set()            # connections present in the last snapshot
+_new_conns: dict = defaultdict(list) # ip -> [(timestamp, direction, service port)]
+_last_alert: dict = {}               # (ip, threat) -> time of last alert
+ALERT_COOLDOWN = 300                 # seconds before repeating the same alert
+
+SCAN_PORTS     = 10    # different service ports for one IP within 60 s
+RATE_LIMIT     = 150   # new connections for one IP within 60 s
+SYN_SENT_LIMIT = 10    # unanswered outbound attempts to one IP at the same time
 
 # Network I/O history for real-time chart (60 data points = ~60 seconds)
 net_history = {
@@ -70,9 +117,6 @@ SUSPICIOUS_PORTS = {
     3389,                   # RDP
 }
 
-# Connection states
-HIGH_THREAT_STATUS = {'SYN_SENT', 'SYN_RECV'}
-
 # Web ports to watch for "active websites"
 WEB_PORTS = {80, 443, 8080, 8443, 8000, 3000, 4000}
 
@@ -81,6 +125,7 @@ WEB_PORTS = {80, 443, 8080, 8443, 8000, 3000, 4000}
 # ip -> (hostname, resolved_at)
 _dns_cache: dict = {}
 _dns_lock = threading.Lock()
+_dns_pending: set = set()
 _dns_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix='dns')
 
 # ip -> {host, ip, port, process, pid, first_seen, last_seen, count, threat}
@@ -109,15 +154,16 @@ def get_hostname(ip: str) -> str:
     host = _resolve(ip)
     with _dns_lock:
         _dns_cache[ip] = (host, time.time())
+        _dns_pending.discard(ip)
     return host
 
 def _async_resolve(ip: str):
     """Submit a non-blocking DNS resolution for an IP."""
     with _dns_lock:
-        if ip in _dns_cache:
+        entry = _dns_cache.get(ip)
+        if ip in _dns_pending or (entry and time.time() - entry[1] < 600):
             return
-        # Placeholder while resolving
-        _dns_cache[ip] = (ip, time.time())
+        _dns_pending.add(ip)
     _dns_executor.submit(get_hostname, ip)
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -136,6 +182,16 @@ def _is_loopback(ip: str) -> bool:
         return ipaddress.ip_address(ip).is_loopback
     except ValueError:
         return False
+
+def _clean_ip(value) -> str:
+    """Return a normalised IP address, or '' if value is not one."""
+    value = value.strip() if isinstance(value, str) else ''
+    if '%' in value:   # IPv6 zone ids may hold any text, so never pass them on
+        return ''
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return ''
 
 def _parse_addr(s: str):
     """Parse 'ip:port' or '[ipv6]:port' → (ip_str, port_int)."""
@@ -227,14 +283,16 @@ def add_event(severity: str, event_type: str, source_ip: str, description: str, 
 
 def get_cpu_metrics() -> dict:
     freq = psutil.cpu_freq()
+    # psutil reports GHz instead of MHz on some Apple Silicon versions
+    scale = 1000 if freq and 0 < freq.current < 100 else 1
     load = os.getloadavg() if hasattr(os, 'getloadavg') else (0, 0, 0)
     return {
         'percent':     psutil.cpu_percent(interval=None),
         'per_core':    psutil.cpu_percent(percpu=True),
         'count':       psutil.cpu_count(logical=False),
         'logical':     psutil.cpu_count(logical=True),
-        'freq_mhz':    round(freq.current) if freq else 0,
-        'freq_max':    round(freq.max) if freq else 0,
+        'freq_mhz':    round(freq.current * scale) if freq else 0,
+        'freq_max':    round(freq.max * scale) if freq else 0,
         'load_1':      round(load[0], 2),
         'load_5':      round(load[1], 2),
         'load_15':     round(load[2], 2),
@@ -375,78 +433,71 @@ def get_network_io() -> dict:
 
 # ─── Network Connection Analysis ─────────────────────────────────────────────
 
-def _threat_level(conn) -> str:
-    """Return threat level string for a connection."""
-    if not conn.raddr:
-        return 'NONE'
+def _analyze(rows: list) -> list:
+    """Return a threat level for each lsof row."""
+    global _known_conns
+    now       = time.time()
+    listening = {r['local_port'] for r in rows if r['status'] == 'LISTEN'}
 
-    ip   = conn.raddr.ip
-    port = conn.raddr.port
+    def inbound(r):
+        return r['local_port'] in listening or r['status'] == 'SYN_RCVD'
 
-    if ip in blocked_ips:
-        return 'BLOCKED'
+    def service_port(r):
+        # The other end's port is random on inbound connections, so use ours.
+        return r['local_port'] if inbound(r) else r['remote_port']
 
-    if _is_loopback(ip) or _is_private(ip):
-        return 'NONE'
+    external = [r for r in rows if r['remote_ip'] and not _is_private(r['remote_ip'])]
 
-    now     = time.time()
-    threats = []
+    with _detect_lock:
+        current = {(r['remote_ip'], r['remote_port'], r['local_port']): r for r in external}
+        for key, r in current.items():
+            if key not in _known_conns:
+                direction = 'in' if inbound(r) else 'out'
+                _new_conns[r['remote_ip']].append((now, direction, service_port(r)))
+        _known_conns = set(current)
+        for ip in list(_new_conns):
+            _new_conns[ip] = [e for e in _new_conns[ip] if now - e[0] < 60]
+            if not _new_conns[ip]:
+                del _new_conns[ip]
+        recent = {ip: list(events) for ip, events in _new_conns.items()}
 
-    # 1. Suspicious port — always a signal regardless of direction
-    if port in SUSPICIOUS_PORTS:
-        threats.append('suspicious_port')
+    syn_sent = defaultdict(int)
+    for r in external:
+        if r['status'] == 'SYN_SENT':
+            syn_sent[r['remote_ip']] += 1
 
-    # 2. Port scan: same remote IP seen on many DIFFERENT ports within 60 s
-    #    Legitimate browsers only use 443/80, so 10+ unique ports = real scan.
-    history = connection_history[ip]
-    history.append((now, port))
-    connection_history[ip] = [(t, p) for t, p in history if now - t < 60]
-    unique_ports = len({p for _, p in connection_history[ip]})
-    if unique_ports >= 10:
-        threats.append('port_scan')
+    levels = []
+    for r in rows:
+        ip = r['remote_ip']
+        if ip and ip in blocked_ips:
+            levels.append('BLOCKED')
+            continue
+        if not ip or _is_private(ip):
+            levels.append('NONE')
+            continue
 
-    # 3. High connection RATE — browsers routinely open 50-80 conns to CDNs;
-    #    only flag well above that to catch actual floods/scans (>150/min).
-    rates = connection_rates[ip]
-    rates.append(now)
-    connection_rates[ip] = [t for t in rates if now - t < 60]
-    if len(connection_rates[ip]) > 150:
-        threats.append('high_rate')
-
-    # 4. SYN flood / half-open scan indicator
-    if conn.status in HIGH_THREAT_STATUS:
-        threats.append('syn_state')
-
-    # Severity: CRITICAL needs 2+ signals; HIGH needs 1 real signal
-    if len(threats) >= 2:
-        return 'CRITICAL'
-    if 'port_scan' in threats or 'high_rate' in threats or 'syn_state' in threats:
-        return 'HIGH'
-    if 'suspicious_port' in threats:
-        return 'MEDIUM'
-
-    # External established — show as LOW (informational, not alarming)
-    if conn.status == 'ESTABLISHED':
-        return 'LOW'
-
-    return 'NONE'
-
-class _FakeConn:
-    """Adapter so _threat_level() works with lsof rows."""
-    def __init__(self, row):
-        self.raddr  = type('A', (), {'ip': row['remote_ip'], 'port': row['remote_port']})() if row['remote_ip'] else None
-        self.laddr  = type('A', (), {'ip': row['local_ip'],  'port': row['local_port']})()
-        self.status = row['status']
-        self.pid    = row['pid']
+        events = recent.get(ip, [])
+        ports  = {d: {p for _, dd, p in events if dd == d} for d in ('in', 'out')}
+        suspicious_port = service_port(r) in SUSPICIOUS_PORTS
+        strong = [
+            max(len(ports['in']), len(ports['out'])) >= SCAN_PORTS,              # port scan
+            len(events) > RATE_LIMIT,                                            # flood
+            r['status'] == 'SYN_RCVD' or syn_sent[ip] >= SYN_SENT_LIMIT,         # half-open
+        ]
+        if sum(strong) + suspicious_port >= 2:
+            levels.append('CRITICAL')
+        elif any(strong):
+            levels.append('HIGH')
+        elif suspicious_port:
+            levels.append('MEDIUM')
+        else:
+            levels.append('LOW' if r['status'] == 'ESTABLISHED' else 'NONE')
+    return levels
 
 def get_connections() -> list:
     conns = []
-    for row in _get_lsof_connections():
-        if not row['local_ip']:
-            continue
-        fake   = _FakeConn(row)
-        threat = _threat_level(fake)
-
+    rows  = [r for r in _get_lsof_connections() if r['local_ip']]
+    for row, threat in zip(rows, _analyze(rows)):
         remote_ip   = row['remote_ip']
         remote_port = row['remote_port']
 
@@ -695,6 +746,29 @@ def check_privacy():
 _last_log_check = 0.0
 _seen_log_ips: dict = defaultdict(int)  # ip -> failure_count this cycle
 
+# The address is matched at the end of the message, because the username before
+# it is chosen by whoever is trying to log in.
+_AUTH_PATTERNS = [
+    re.compile(r'Failed password for .* from (\S+) port \d+'),
+    re.compile(r'Invalid user .* from (\S+) port \d+'),
+    re.compile(r'authentication error for .* from (\S+)'),
+]
+
+def _count_auth_failures(text: str) -> dict:
+    """Return {ip: failures}. One attempt can log several kinds of line, so use
+    the most frequent kind for each IP instead of adding them up."""
+    totals: dict = defaultdict(int)
+    for pattern in _AUTH_PATTERNS:
+        counts: dict = defaultdict(int)
+        for line in text.splitlines():
+            m  = pattern.search(line)
+            ip = _clean_ip(m.group(1)) if m else ''
+            if ip:
+                counts[ip] += 1
+        for ip, n in counts.items():
+            totals[ip] = max(totals[ip], n)
+    return dict(totals)
+
 def check_auth_logs():
     global _last_log_check
     now = time.time()
@@ -706,17 +780,15 @@ def check_auth_logs():
         result = subprocess.run(
             ['log', 'show', '--last', '2m',
              '--predicate',
-             'process == "sshd" OR process == "sudo" OR '
+             'process BEGINSWITH "sshd" OR process == "sudo" OR '
              'eventMessage CONTAINS "authentication failure" OR '
              'eventMessage CONTAINS "Invalid user"',
              '--style', 'compact'],
             capture_output=True, text=True, timeout=10
         )
-        ip_failures: dict = defaultdict(int)
-        for line in result.stdout.splitlines():
-            m = re.search(r'(?:Failed password|Invalid user)[^\d]*(\d+\.\d+\.\d+\.\d+)', line)
-            if m:
-                ip_failures[m.group(1)] += 1
+        ip_failures = _count_auth_failures(result.stdout)
+        for ip in [ip for ip in _seen_log_ips if ip not in ip_failures]:
+            del _seen_log_ips[ip]   # that burst is over; alert again next time
         for ip, count in ip_failures.items():
             if count >= 3 and _seen_log_ips.get(ip, 0) < count:
                 _seen_log_ips[ip] = count
@@ -732,9 +804,10 @@ def check_auth_logs():
 
 def _monitor_loop():
     # Reset threat trackers so stale data from a previous run doesn't fire alerts
-    connection_history.clear()
-    connection_rates.clear()
-    alerted_connections.clear()
+    global _known_conns
+    _known_conns = set()
+    _new_conns.clear()
+    _last_alert.clear()
 
     # Seed baseline
     c = psutil.net_io_counters()
@@ -760,9 +833,9 @@ def _monitor_loop():
             # Fire events for new high-threat connections
             for conn in conns:
                 if conn['threat'] in ('HIGH', 'CRITICAL') and conn['remote_ip']:
-                    key = (conn['remote_ip'], conn['local'])
-                    if key not in alerted_connections:
-                        alerted_connections.add(key)
+                    key = (conn['remote_ip'], conn['threat'])
+                    if time.time() - _last_alert.get(key, 0) > ALERT_COOLDOWN:
+                        _last_alert[key] = time.time()
                         add_event(
                             conn['threat'], 'THREAT_CONNECTION', conn['remote_ip'],
                             f"Suspicious connection {conn['remote_ip']}→{conn['local']} "
@@ -864,46 +937,100 @@ def api_disk_system_restore():
 def api_disk_removed():
     return jsonify({'removed': list(_removed_system_disks)})
 
-@app.route('/api/block', methods=['POST'])
-def api_block():
-    ip = (request.get_json() or {}).get('ip', '').strip()
-    try:
-        ipaddress.ip_address(ip)
-    except ValueError:
-        return jsonify({'error': 'Invalid IP'}), 400
+# ─── Firewall (pf) ────────────────────────────────────────────────────────────
 
-    if ip in blocked_ips:
-        return jsonify({'status': 'already_blocked', 'ip': ip})
+# The stock macOS /etc/pf.conf evaluates every anchor under com.apple/, so rules
+# placed here take effect without editing any system file.
+_PF_ANCHOR    = 'com.apple/localsiem'
+_BLOCK_FILE   = os.path.join(_HERE, 'blocked_ips.json')
+_firewall_lock = threading.Lock()
 
-    blocked_ips.add(ip)
+def _pf_command(ips, kill_ip: str = '') -> str:
+    """Shell command that makes pf block exactly these IPs. ips must be clean."""
+    rules = []
+    if ips:
+        rules = [
+            f"table <siem_blocked> persist {{ {', '.join(sorted(ips))} }}",
+            'block drop quick from <siem_blocked> to any',
+            'block drop quick from any to <siem_blocked>',
+        ]
+    quoted = ' '.join(f"'{r}'" for r in rules) or "''"
+    pf  = '/sbin/pfctl'
+    cmd = f"printf '%s\\n' {quoted} | {pf} -a {_PF_ANCHOR} -f - || exit 1"
+    if ips:
+        cmd += (f"; {pf} -s info | grep -q 'Status: Enabled' || {pf} -E || exit 1"
+                f"; {pf} -sr | grep -q 'anchor \"com.apple/\\*\"' || exit 1")
+    if kill_ip:   # drop connections that are already open
+        anywhere = '::/0' if ':' in kill_ip else '0.0.0.0/0'
+        cmd += f"; {pf} -k {kill_ip}; {pf} -k {anywhere} -k {kill_ip}; true"
+    return cmd
 
-    # Try actual pf block (requires sudo; will silently fail otherwise)
-    method = 'dashboard_only'
+def _apply_firewall(ips, kill_ip: str = '') -> bool:
+    """Apply the block list. macOS shows its own administrator password prompt."""
     try:
         r = subprocess.run(
-            ['sudo', '-n', 'pfctl', '-t', 'siem_blocked', '-T', 'add', ip],
-            capture_output=True, timeout=3
+            ['osascript',
+             '-e', 'on run argv',
+             '-e', 'do shell script (item 1 of argv) with administrator privileges',
+             '-e', 'end run',
+             _pf_command(ips, kill_ip)],
+            capture_output=True, timeout=120
         )
-        if r.returncode == 0:
-            method = 'pf_firewall'
+        return r.returncode == 0
     except Exception:
+        return False
+
+def _save_blocked():
+    try:
+        with open(_BLOCK_FILE, 'w') as f:
+            json.dump({'boot': psutil.boot_time(), 'ips': sorted(blocked_ips)}, f)
+    except OSError as e:
+        print(f'[WARN] could not save block list: {e}', flush=True)
+
+def _load_blocked():
+    """pf rules outlive this server but not a reboot, so only reload the list if
+    the Mac has not restarted since it was saved."""
+    try:
+        with open(_BLOCK_FILE) as f:
+            data = json.load(f)
+        if abs(data['boot'] - psutil.boot_time()) < 60:
+            blocked_ips.update(ip for ip in map(_clean_ip, data['ips']) if ip)
+    except (OSError, ValueError, KeyError, TypeError):
         pass
 
-    add_event('INFO', 'IP_BLOCKED', ip, f"IP {ip} blocked ({method})", f'Method: {method}')
+@app.route('/api/block', methods=['POST'])
+def api_block():
+    ip = _clean_ip((request.get_json() or {}).get('ip', ''))
+    if not ip:
+        return jsonify({'error': 'Invalid IP'}), 400
+    addr = ipaddress.ip_address(ip)
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return jsonify({'error': 'This address cannot be blocked'}), 400
+
+    with _firewall_lock:
+        if ip in blocked_ips:
+            return jsonify({'status': 'already_blocked', 'ip': ip})
+        if not _apply_firewall(blocked_ips | {ip}, kill_ip=ip):
+            add_event('MEDIUM', 'BLOCK_FAILED', ip, f"IP {ip} was NOT blocked",
+                      'Firewall change was cancelled or failed')
+            return jsonify({'error': f'{ip} was NOT blocked. The firewall change was cancelled or failed.'}), 500
+        blocked_ips.add(ip)
+        _save_blocked()
+
+    add_event('INFO', 'IP_BLOCKED', ip, f"IP {ip} blocked in the macOS firewall")
     socketio.emit('blocked_update', list(blocked_ips), namespace='/')
-    return jsonify({'status': 'blocked', 'ip': ip, 'method': method})
+    return jsonify({'status': 'blocked', 'ip': ip, 'method': 'pf_firewall'})
 
 @app.route('/api/unblock', methods=['POST'])
 def api_unblock():
-    ip = (request.get_json() or {}).get('ip', '').strip()
-    blocked_ips.discard(ip)
-    try:
-        subprocess.run(
-            ['sudo', '-n', 'pfctl', '-t', 'siem_blocked', '-T', 'delete', ip],
-            capture_output=True, timeout=3
-        )
-    except Exception:
-        pass
+    ip = _clean_ip((request.get_json() or {}).get('ip', ''))
+    with _firewall_lock:
+        if ip not in blocked_ips:
+            return jsonify({'error': 'That IP is not blocked'}), 404
+        if not _apply_firewall(blocked_ips - {ip}):
+            return jsonify({'error': f'{ip} is still blocked. The firewall change was cancelled or failed.'}), 500
+        blocked_ips.discard(ip)
+        _save_blocked()
     add_event('INFO', 'IP_UNBLOCKED', ip, f"IP {ip} unblocked")
     socketio.emit('blocked_update', list(blocked_ips), namespace='/')
     return jsonify({'status': 'unblocked', 'ip': ip})
@@ -925,6 +1052,10 @@ def _country_flag(code: str) -> str:
 @app.route('/api/investigate/<path:ip>')
 def api_investigate(ip):
     import urllib.request, urllib.error
+
+    ip = _clean_ip(ip)
+    if not ip:
+        return jsonify({'error': 'Invalid IP'}), 400
 
     result = {
         'ip':        ip,
@@ -955,7 +1086,7 @@ def api_investigate(ip):
     # 3. Traceroute (max 15 hops, 1 probe, 2s timeout per hop)
     try:
         tr = subprocess.run(
-            ['traceroute', '-m', '15', '-q', '1', '-w', '2', ip],
+            ['traceroute6' if ':' in ip else 'traceroute', '-m', '15', '-q', '1', '-w', '2', ip],
             capture_output=True, text=True, timeout=35
         )
         hops = []
@@ -1041,10 +1172,11 @@ if __name__ == '__main__':
     print('  ╚══════════════════════════════════════════╝')
     print()
 
+    _load_blocked()
     add_event('INFO', 'SYSTEM_START', 'localhost',
               f'SIEM monitor started on {psutil.cpu_count()} CPU cores')
 
     t = threading.Thread(target=_monitor_loop, daemon=True)
     t.start()
 
-    socketio.run(app, host='127.0.0.1', port=5555, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)
+    socketio.run(app, host='127.0.0.1', port=PORT, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)
